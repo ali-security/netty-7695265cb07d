@@ -122,17 +122,26 @@ public final class RtspMethods {
             throw new NullPointerException("name");
         }
 
-        name = name.trim().toUpperCase();
+        // Do not trim the name: String.trim() strips every leading/trailing octet <= 0x20,
+        // so a method token such as "PLAY\0" or "\rTEARDOWN" would otherwise be laundered
+        // into a cached standard method (CVE-2026-93565).
+        name = name.toUpperCase();
         if (name.length() == 0) {
             throw new IllegalArgumentException("empty name");
+        }
+
+        for (int i = 0; i < name.length(); i ++) {
+            char c = name.charAt(i);
+            if (Character.isISOControl(c) || Character.isWhitespace(c)) {
+                throw new IllegalArgumentException("invalid character in name");
+            }
         }
 
         HttpMethod result = methodMap.get(name);
         if (result != null) {
             return result;
-        } else {
-            return new HttpMethod(name);
         }
+        return new HttpMethod(name);
     }
 
     private RtspMethods() {
