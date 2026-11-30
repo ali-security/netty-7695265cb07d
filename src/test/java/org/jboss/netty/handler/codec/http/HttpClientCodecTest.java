@@ -97,4 +97,99 @@ public class HttpClientCodecTest {
         }
 
     }
+
+    @Test
+    public void testInformationalResponseKeepsPairsInSync() {
+        String data = "HTTP/1.1 102 Processing\r\n" +
+                "Status-URI: Status-URI:http://status.com; 404\r\n" +
+                "\r\n" +
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Length: 5\r\n" +
+                "\r\n"; // No contents; we're responding to a HEAD request.
+        String data2 = "HTTP/1.1 200 OK\r\n" +
+                "Content-Length: 8\r\n" +
+                "\r\n" +
+                "12345678";
+        HttpClientCodec codec = new HttpClientCodec();
+        DecoderEmbedder<Object> decoder = new DecoderEmbedder<Object>(codec);
+        EncoderEmbedder<ChannelBuffer> encoder = new EncoderEmbedder<ChannelBuffer>(codec);
+
+        assertTrue(encoder.offer(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.HEAD, "/")));
+        assertNotNull(encoder.poll());
+        assertNull(encoder.poll());
+
+        assertTrue(decoder.offer(ChannelBuffers.copiedBuffer(data, CharsetUtil.ISO_8859_1)));
+        HttpResponse res = (HttpResponse) decoder.poll();
+        assertSame(HttpVersion.HTTP_1_1, res.getProtocolVersion());
+        assertEquals(HttpResponseStatus.PROCESSING, res.getStatus());
+        assertFalse(res.isChunked());
+        assertEquals(0, res.getContent().readableBytes());
+
+        res = (HttpResponse) decoder.poll();
+        assertSame(HttpVersion.HTTP_1_1, res.getProtocolVersion());
+        assertEquals(HttpResponseStatus.OK, res.getStatus());
+        // If it had not been a HEAD request, server *would* have sent 5 bytes of contents...
+        assertEquals(5, HttpHeaders.getContentLength(res));
+        // ... but it is a HEAD request, so we get zero bytes.
+        assertFalse(res.isChunked());
+        assertEquals(0, res.getContent().readableBytes());
+        assertNull(decoder.poll());
+
+        assertTrue(encoder.offer(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/")));
+        assertNotNull(encoder.poll());
+        assertNull(encoder.poll());
+
+        assertTrue(decoder.offer(ChannelBuffers.copiedBuffer(data2, CharsetUtil.ISO_8859_1)));
+        res = (HttpResponse) decoder.poll();
+        assertSame(HttpVersion.HTTP_1_1, res.getProtocolVersion());
+        assertEquals(HttpResponseStatus.OK, res.getStatus());
+        assertFalse(res.isChunked());
+        assertEquals("12345678", res.getContent().toString(CharsetUtil.ISO_8859_1));
+        assertNull(decoder.poll());
+
+        assertFalse(decoder.finish());
+    }
+
+    @Test
+    public void testInformationalFollowedByResponse() {
+        HttpClientCodec codec = new HttpClientCodec();
+        DecoderEmbedder<Object> decoder = new DecoderEmbedder<Object>(codec);
+        EncoderEmbedder<ChannelBuffer> encoder = new EncoderEmbedder<ChannelBuffer>(codec);
+
+        assertTrue(encoder.offer(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/1")));
+        assertNotNull(encoder.poll());
+        assertNull(encoder.poll());
+
+        assertTrue(encoder.offer(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.HEAD, "/2")));
+        assertNotNull(encoder.poll());
+        assertNull(encoder.poll());
+
+        String responseStr =
+                "HTTP/1.1 103 Early Hints\r\n\r\n" + // Early response to first GET request
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello" + // Actual response to first GET request
+                "HTTP/1.1 200 OK\r\n\r\n"; // Body-less response to second HEAD request
+        assertTrue(decoder.offer(ChannelBuffers.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+
+        // Response 1: Early hints to first GET request.
+        HttpResponse response = (HttpResponse) decoder.poll();
+        assertEquals(103, response.getStatus().getCode());
+        assertFalse(response.isChunked());
+        assertEquals(0, response.getContent().readableBytes());
+
+        // Response 2: Actual response, with contents, to first GET request.
+        response = (HttpResponse) decoder.poll();
+        assertEquals(HttpResponseStatus.OK, response.getStatus());
+        assertEquals(5, HttpHeaders.getContentLength(response));
+        assertFalse(response.isChunked());
+        assertEquals("hello", response.getContent().toString(CharsetUtil.US_ASCII));
+
+        // Response 3: Actual response, with no contents, to second HEAD request.
+        response = (HttpResponse) decoder.poll();
+        assertEquals(HttpResponseStatus.OK, response.getStatus());
+        assertFalse(response.isChunked());
+        assertEquals(0, response.getContent().readableBytes());
+
+        assertNull(decoder.poll());
+        assertFalse(decoder.finish());
+    }
 }
