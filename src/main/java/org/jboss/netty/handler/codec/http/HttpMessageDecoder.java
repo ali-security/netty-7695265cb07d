@@ -22,6 +22,7 @@ import org.jboss.netty.channel.ChannelHandlerContext;
 import org.jboss.netty.channel.ChannelPipeline;
 import org.jboss.netty.handler.codec.frame.TooLongFrameException;
 import org.jboss.netty.handler.codec.replay.ReplayingDecoder;
+import org.jboss.netty.util.internal.SystemPropertyUtil;
 
 import java.util.List;
 
@@ -100,10 +101,29 @@ import java.util.List;
  */
 public abstract class HttpMessageDecoder extends ReplayingDecoder<HttpMessageDecoder.State> {
 
+    private static final String INVALID_LINE_SEPARATOR =
+            "HTTP start- and header field-lines must be terminated by a CR LF octet pair";
+    private static final String INVALID_CHUNK_LINE_SEPARATOR =
+            "HTTP chunk header lines must be terminated by a CR LF octet pair";
+    private static final String INVALID_CHUNK_TERMINATION =
+            "Chunk data sections must be terminated by a CR LF octet pair";
+
     private final int maxInitialLineLength;
     private final int maxHeaderSize;
     private final int maxChunkSize;
     private final boolean allowDuplicateContentLengths;
+    /**
+     * RFC 9112 requires the start-line and the header (and trailer) field-lines to be terminated by
+     * a CR LF octet pair. When {@code true} (the default), a lone LF or a bare CR is rejected there,
+     * so that this decoder cannot disagree with an intermediary on where a message ends. The default
+     * can be overridden with the {@code io.netty.handler.codec.http.defaultStrictLineParsing} system
+     * property. Chunk-size lines and chunk data are always parsed strictly.
+     * <p>
+     * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-message-format">RFC 9112 Section 2.1</a>
+     * and <a href="https://github.com/netty/netty/security/advisories/GHSA-fghv-69vj-qj49">CVE-2025-58056</a>.
+     */
+    private final boolean strictLineParsing =
+            SystemPropertyUtil.getBoolean("io.netty.handler.codec.http.defaultStrictLineParsing", true);
     private HttpMessage message;
     private ChannelBuffer content;
     private long chunkSize;
@@ -201,7 +221,8 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<HttpMessageDec
         }
         case READ_INITIAL: {
             String[] initialLine = splitInitialLine(
-                    readLine(buffer, maxInitialLineLength, skippedControlChars));
+                    readLine(buffer, maxInitialLineLength, skippedControlChars,
+                            strictLineParsing ? INVALID_LINE_SEPARATOR : null));
             if (initialLine.length < 3) {
                 // Invalid initial line - ignore.
                 skippedControlChars = 0;
@@ -338,7 +359,9 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<HttpMessageDec
          * read chunk, read and ignore the CRLF and repeat until 0
          */
         case READ_CHUNK_SIZE: {
-            String line = readLine(buffer, maxInitialLineLength);
+            // A chunk-size line must always end with CR LF: a proxy that treats a lone LF as part of
+            // a chunk extension would otherwise frame the chunked body differently (CVE-2025-58056).
+            String line = readLine(buffer, maxInitialLineLength, 0, INVALID_CHUNK_LINE_SEPARATOR);
             int chunkSize = getChunkSize(line);
             this.chunkSize = chunkSize;
             if (chunkSize == 0) {
@@ -397,18 +420,16 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<HttpMessageDec
             }
         }
         case READ_CHUNK_DELIMITER: {
-            for (;;) {
-                byte next = buffer.readByte();
-                if (next == HttpConstants.CR) {
-                    if (buffer.readByte() == HttpConstants.LF) {
-                        checkpoint(State.READ_CHUNK_SIZE);
-                        return null;
-                    }
-                } else if (next == HttpConstants.LF) {
-                    checkpoint(State.READ_CHUNK_SIZE);
-                    return null;
-                }
+            // The chunk data must be followed by exactly CR LF; anything else means the sender and
+            // this decoder disagree on the chunk boundaries.
+            int rIdx = buffer.readerIndex();
+            if (buffer.getByte(rIdx) != HttpConstants.CR ||
+                    buffer.getByte(rIdx + 1) != HttpConstants.LF) {
+                throw new IllegalArgumentException(INVALID_CHUNK_TERMINATION);
             }
+            buffer.skipBytes(2);
+            checkpoint(State.READ_CHUNK_SIZE);
+            return null;
         }
         case READ_CHUNK_FOOTER: {
             HttpChunkTrailer trailer = readTrailingHeaders(buffer);
@@ -661,8 +682,16 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<HttpMessageDec
                 if (nextByte == HttpConstants.LF) {
                     break loop;
                 }
+                if (strictLineParsing) {
+                    // A bare CR is not a valid line separator (RFC 9112 Section 2.2).
+                    throw new IllegalArgumentException(INVALID_LINE_SEPARATOR);
+                }
                 break;
             case HttpConstants.LF:
+                if (strictLineParsing) {
+                    // A lone LF is not a valid line separator (RFC 9112 Section 2.1).
+                    throw new IllegalArgumentException(INVALID_LINE_SEPARATOR);
+                }
                 break loop;
             }
 
@@ -700,19 +729,19 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<HttpMessageDec
         return Integer.parseInt(hex, 16);
     }
 
-    private static String readLine(ChannelBuffer buffer, int maxLineLength) throws TooLongFrameException {
-        return readLine(buffer, maxLineLength, 0);
-    }
-
     /**
      * Reads a single CRLF/LF-terminated line, enforcing that the total number of consumed bytes
      * (including the {@code initialLength} already accounted for by the caller) does not exceed
      * {@code maxLineLength}. The {@code initialLength} hook lets the initial-line decoder share the
      * {@code maxInitialLineLength} budget with any leading control characters skipped by
      * {@link #skipControlCharacters(ChannelBuffer)} (see https://github.com/netty/netty/issues/10111).
+     * <p>
+     * When {@code invalidLineSeparator} is not {@code null}, the line must be terminated by a CR LF
+     * octet pair: a lone LF or a bare CR is rejected with an {@link IllegalArgumentException} carrying
+     * that message (CVE-2025-58056).
      */
-    private static String readLine(ChannelBuffer buffer, int maxLineLength, int initialLength)
-            throws TooLongFrameException {
+    private static String readLine(ChannelBuffer buffer, int maxLineLength, int initialLength,
+            String invalidLineSeparator) throws TooLongFrameException {
         StringBuilder sb = new StringBuilder(64);
         int lineLength = initialLength;
         while (true) {
@@ -722,7 +751,13 @@ public abstract class HttpMessageDecoder extends ReplayingDecoder<HttpMessageDec
                 if (nextByte == HttpConstants.LF) {
                     return sb.toString();
                 }
+                if (invalidLineSeparator != null) {
+                    throw new IllegalArgumentException(invalidLineSeparator);
+                }
             } else if (nextByte == HttpConstants.LF) {
+                if (invalidLineSeparator != null) {
+                    throw new IllegalArgumentException(invalidLineSeparator);
+                }
                 return sb.toString();
             } else {
                 if (lineLength >= maxLineLength) {
