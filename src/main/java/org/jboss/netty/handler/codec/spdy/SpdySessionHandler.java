@@ -49,6 +49,9 @@ public class SpdySessionHandler extends SimpleChannelUpstreamHandler
     private volatile int localConcurrentStreams  = DEFAULT_MAX_CONCURRENT_STREAMS;
     private volatile int maxConcurrentStreams    = DEFAULT_MAX_CONCURRENT_STREAMS;
 
+    private static final int DEFAULT_MAX_LOCAL_CONCURRENT_STREAMS = 100;
+    private final int maxLocalConcurrentStreams;
+
     private static final int DEFAULT_WINDOW_SIZE = 64 * 1024; // 64 KB default initial window size
     private volatile int initialSendWindowSize    = DEFAULT_WINDOW_SIZE;
     private volatile int initialReceiveWindowSize = DEFAULT_WINDOW_SIZE;
@@ -75,10 +78,33 @@ public class SpdySessionHandler extends SimpleChannelUpstreamHandler
      *                handle the client endpoint of the connection.
      */
     public SpdySessionHandler(int version, boolean server) {
+        this(version, server, DEFAULT_MAX_LOCAL_CONCURRENT_STREAMS);
+    }
+
+    /**
+     * Creates a new session handler.
+     *
+     * @param version the protocol version
+     * @param server  {@code true} if and only if this session handler should
+     *                handle the server endpoint of the connection.
+     *                {@code false} if and only if this session handler should
+     *                handle the client endpoint of the connection.
+     * @param maxLocalConcurrentStreams the maximum number of concurrent remote-initiated streams
+     *                that will be accepted. This bounds the memory a remote peer can force this
+     *                handler to allocate by opening streams. {@code SYN_STREAM} frames received
+     *                once this limit is reached are rejected with a {@code RST_STREAM} carrying
+     *                {@link SpdyStreamStatus#REFUSED_STREAM}. Must be positive.
+     */
+    public SpdySessionHandler(int version, boolean server, int maxLocalConcurrentStreams) {
         if (version < SPDY_MIN_VERSION || version > SPDY_MAX_VERSION) {
             throw new IllegalArgumentException(
                     "unsupported version: " + version);
         }
+        if (maxLocalConcurrentStreams <= 0) {
+            throw new IllegalArgumentException(
+                    "maxLocalConcurrentStreams: " + maxLocalConcurrentStreams + " (expected: > 0)");
+        }
+        this.maxLocalConcurrentStreams = maxLocalConcurrentStreams;
         this.server = server;
         flowControl = version >= 3;
     }
@@ -707,6 +733,9 @@ public class SpdySessionHandler extends SimpleChannelUpstreamHandler
         if (spdySession.numActiveStreams() >= maxConcurrentStreams) {
             return false;
         }
+        if (isRemoteInitiatedID(streamId) && numActiveRemoteStreams() >= maxLocalConcurrentStreams) {
+            return false;
+        }
         spdySession.acceptStream(
                 streamId, priority, remoteSideClosed, localSideClosed,
                 initialSendWindowSize, initialReceiveWindowSize);
@@ -714,6 +743,16 @@ public class SpdySessionHandler extends SimpleChannelUpstreamHandler
             lastGoodStreamId = streamId;
         }
         return true;
+    }
+
+    private int numActiveRemoteStreams() {
+        int count = 0;
+        for (Integer streamId : spdySession.getActiveStreamIds()) {
+            if (isRemoteInitiatedID(streamId.intValue())) {
+                count ++;
+            }
+        }
+        return count;
     }
 
     private void halfCloseStream(int streamId, boolean remote, ChannelFuture future) {
