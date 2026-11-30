@@ -25,6 +25,51 @@ import static org.junit.Assert.*;
 
 public class HttpCodecUtilTest {
 
+    @Test
+    public void isEncodingSafeStartLineTokenRejectsInvalidTokens() {
+        String[] tokens = {
+                "http://localhost/\r\n",
+                "/r\r\n?q=1",
+                "http://localhost/\r\n?q=1",
+                "/r\r\n/?q=1",
+                "http://localhost/\r\n/?q=1",
+                "/r\r\n",
+                "http://localhost/ HTTP/1.1\r\n\r\nPOST /p HTTP/1.1\r\n\r\n",
+                "/r HTTP/1.1\r\n\r\nPOST /p HTTP/1.1\r\n\r\n",
+                "GET ",
+                " GET",
+                "HTTP/ 1.1",
+                "HTTP/\r0.9",
+                "HTTP/\n1.1"
+        };
+        for (String token : tokens) {
+            assertFalse(token, isEncodingSafeStartLineToken(token));
+        }
+    }
+
+    @Test
+    public void isEncodingSafeStartLineTokenAcceptsValidTokens() {
+        assertTrue(isEncodingSafeStartLineToken("/path/to/resource?q=1&r=2"));
+        assertTrue(isEncodingSafeStartLineToken("http://localhost/\u00e9"));
+        assertTrue(isEncodingSafeStartLineToken("/JM`j"));
+        assertTrue(isEncodingSafeStartLineToken("/\u00e9\u0100\u4e2d"));
+        assertTrue(isEncodingSafeStartLineToken("*"));
+        assertTrue(isEncodingSafeStartLineToken(""));
+    }
+
+    @Test
+    public void isEncodingSafeStartLineTokenRejectsOnlyCrLfAndSpace() {
+        for (int i = 0; i <= Character.MAX_VALUE; i ++) {
+            char c = (char) i;
+            boolean expected = c != '\n' && c != '\r' && c != ' ';
+            String hex = "0x" + Integer.toHexString(c);
+            // Exercise both the 4-chars-at-a-time loop and the trailing loop.
+            assertEquals(hex, expected, isEncodingSafeStartLineToken("/abc" + c + "def"));
+            assertEquals(hex, expected, isEncodingSafeStartLineToken("/a" + c));
+            assertEquals(hex, expected, isEncodingSafeStartLineToken(String.valueOf(c)));
+        }
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void normalizeAndGetContentLengthEmpty() {
         normalizeAndGetContentLength(Collections.singletonList(""), false, false);

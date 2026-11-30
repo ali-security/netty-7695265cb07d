@@ -20,6 +20,8 @@ import java.util.List;
 
 final class HttpCodecUtil {
 
+    private static final long ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK = 1L << '\n' | 1L << '\r' | 1L << ' ';
+
     static void validateHeaderName(String name) {
         if (name == null) {
             throw new NullPointerException("name");
@@ -107,6 +109,46 @@ final class HttpCodecUtil {
             throw new IllegalArgumentException(
                     "value must not end with '\\r' or '\\n':" + value);
         }
+    }
+
+    /**
+     * Validate that the given request line token is safe for verbatim encoding to the network.
+     * This does not fully check that the token - HTTP method, version, or URI - is valid and formatted correctly.
+     * Only that the token does not contain characters that would break or
+     * desynchronize HTTP message parsing of the start line wherein the token would be included.
+     * <p>
+     * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#name-request-line">RFC 9112, 3.</a>
+     *
+     * @param token The token to check.
+     * @return {@code true} if the token is safe to encode verbatim into the HTTP message output stream,
+     * otherwise {@code false}.
+     */
+    static boolean isEncodingSafeStartLineToken(CharSequence token) {
+        int i = 0;
+        int lenBytes = token.length();
+        int modulo = lenBytes % 4;
+        int lenInts = modulo == 0 ? lenBytes : lenBytes - modulo;
+        for (; i < lenInts; i += 4) {
+            long chars = charMask(token, i) |
+                    charMask(token, i + 1) |
+                    charMask(token, i + 2) |
+                    charMask(token, i + 3);
+            if ((chars & ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK) != 0) {
+                return false;
+            }
+        }
+        for (; i < lenBytes; i++) {
+            long ch = charMask(token, i);
+            if ((ch & ILLEGAL_REQUEST_LINE_TOKEN_OCTET_MASK) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static long charMask(CharSequence token, int i) {
+        char c = token.charAt(i);
+        return c < 64 ? 1L << c : 0;
     }
 
     static boolean isTransferEncodingChunked(HttpMessage m) {
