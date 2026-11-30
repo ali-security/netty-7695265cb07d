@@ -1,12 +1,24 @@
 language: java
-jdk:
-  - oraclejdk7
-  - openjdk7
-branches:
-  only:
-    - master
-    - 3
-    - 3.5
-before_install: 'mvn -version'
-install: 'mvn -DskipTests clean install'
-
+# Travis no longer provisions oraclejdk7/openjdk7 and its bundled Maven 3.9
+# needs Java 8+, so JDK 7 (the release's Build-Jdk 1.7.0_25; the pom enforces
+# [1.7.0,)) and Maven 3.3.9 are downloaded in before_install.
+before_install:
+  - mkdir -p $HOME/seal-tools
+  - curl -fsSL -o $HOME/seal-tools/zulu7.tar.gz https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz
+  - tar -xzf $HOME/seal-tools/zulu7.tar.gz -C $HOME/seal-tools
+  - export JAVA_HOME=$HOME/seal-tools/zulu7.56.0.11-ca-jdk7.0.352-linux_x64
+  - curl -fsSL -o $HOME/seal-tools/maven.tar.gz https://archive.apache.org/dist/maven/maven-3/3.3.9/binaries/apache-maven-3.3.9-bin.tar.gz
+  - tar -xzf $HOME/seal-tools/maven.tar.gz -C $HOME/seal-tools
+  - export M2_HOME=$HOME/seal-tools/apache-maven-3.3.9
+  - export PATH=$JAVA_HOME/bin:$M2_HOME/bin:$PATH
+  # The SSL tests use the example's self-signed bogus keystore, which 7u352's
+  # default disabledAlgorithms reject; restore the 2013-era (7u25) defaults.
+  - printf 'jdk.certpath.disabledAlgorithms=MD2\njdk.tls.disabledAlgorithms=\njdk.jar.disabledAlgorithms=\n' > $HOME/seal-tools/java.security.override
+  - export MAVEN_OPTS="-Djava.security.properties=$HOME/seal-tools/java.security.override"
+  - 'mvn -version'
+# package, not install: bundle packaging resolves an unversioned maven-install-plugin
+# to 3.1.1 (Java 8 bytecode), which cannot load on JDK 7.
+install: 'mvn -B -DskipTests -Dcheckstyle.skip=true -Danimal.sniffer.skip=true -Dmaven.javadoc.skip=true clean package'
+script:
+  - mvn -B -Dcheckstyle.skip=true -Danimal.sniffer.skip=true -Dmaven.javadoc.skip=true test
+  - python3 .travis/seal_test_report.py
