@@ -667,6 +667,71 @@ public class HttpMessageDecoderTest {
         testInvalidResponseHeaders0(responseBuffer);
     }
 
+    // ---------------------------------------------------------------------
+    // CVE-2019-16869: no whitespace is allowed between a header field-name and
+    // the colon (RFC 7230 section 3.2.4). For requests this must be rejected
+    // (400 Bad Request); for responses the whitespace is silently skipped so
+    // that interop with non-compliant servers is preserved.
+    // Backport of netty/netty@39cafcb (issue #9571 / PR #9585).
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void testWhitespaceInRequestHeaderName() {
+        // Without the fix this was decoded as "Transfer-Encoding: chunked", while a
+        // front-end ignoring the malformed header would frame the message differently.
+        String requestStr = "GET /some/path HTTP/1.1\r\n" +
+                "Transfer-Encoding : chunked\r\n" +
+                "Host: netty.io\n\r\n";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testTabInRequestHeaderName() {
+        String requestStr = "POST /some/path HTTP/1.1\r\n" +
+                "Host: netty.io\r\n" +
+                "Transfer-Encoding\t: chunked\r\n" +
+                "Content-Length: 5\r\n\r\n" +
+                "0\r\n\r\n";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testWhitespaceInRequestTrailingHeaderName() {
+        String requestStr = "POST /some/path HTTP/1.1\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "0\r\n" +
+                "X-Trailer : netty\r\n\r\n";
+        testInvalidHeaders0(requestStr);
+    }
+
+    @Test
+    public void testWhitespaceInResponseHeaderName() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Transfer-Encoding : chunked\r\n" +
+                "Host: netty.io\n\r\n";
+        DecoderEmbedder<Object> embedder = new DecoderEmbedder<Object>(new HttpResponseDecoder());
+        assertTrue(embedder.offer(ChannelBuffers.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) embedder.poll();
+        assertNotNull(response);
+        assertTrue(response.isChunked());
+        assertEquals(HttpHeaders.Values.CHUNKED, response.getHeader(HttpHeaders.Names.TRANSFER_ENCODING));
+        assertEquals("netty.io", response.getHeader(HttpHeaders.Names.HOST));
+    }
+
+    @Test
+    public void testTabInResponseHeaderName() {
+        String responseStr = "HTTP/1.1 200 OK\r\n" +
+                "Content-Length\t: 1\r\n\r\n" +
+                "a";
+        DecoderEmbedder<Object> embedder = new DecoderEmbedder<Object>(new HttpResponseDecoder());
+        assertTrue(embedder.offer(ChannelBuffers.copiedBuffer(responseStr, CharsetUtil.US_ASCII)));
+        HttpResponse response = (HttpResponse) embedder.poll();
+        assertNotNull(response);
+        assertEquals("1", response.getHeader(HttpHeaders.Names.CONTENT_LENGTH));
+        assertEquals("a", response.getContent().toString(CharsetUtil.US_ASCII));
+        assertNull(embedder.poll());
+    }
+
     private static void testInvalidHeaders0(String requestStr) {
         testInvalidHeaders0(new HttpRequestDecoder(), requestStr);
     }
